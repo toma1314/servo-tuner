@@ -1,0 +1,9 @@
+build/
+imgui.ini
+backups/
+*.log
+.vs/
+.vscode/
+vcpkg_installed/
+# 厂商 DLL 不随仓库分发
+PCI400.dll

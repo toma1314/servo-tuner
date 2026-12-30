@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "servo-tuner",
+  "version-string": "0.1.0",
+  "builtin-baseline": "15dc4ca2e071185ed71fea051949d336f449d5ff",
+  "dependencies": [
+    {
+      "name": "imgui",
+      "features": ["win32-binding", "dx11-binding", "docking-experimental"]
+    },
+    "implot",
+    "nlohmann-json",
+    "gtest"
+  ]
+}
