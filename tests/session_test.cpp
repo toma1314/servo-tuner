@@ -15,6 +15,10 @@ struct Probe {
     std::atomic<int>    enables{0}, disables{0}, estops{0}, stops{0}, leases{0}, moves{0}, disconnects{0};
     std::atomic<bool>   failPoll{false}, fault{false}, loseFeedback{false}, connectFails{false};
     std::atomic<double> followErr{0.0};
+    // 急停时序注入
+    std::atomic<bool>     estopOnDequeue{false}, holdOnDequeue{false}, held{false}, release{false};
+    std::atomic<bool>     finishMoves{false}, estopBeforeNextLeg{false}, estopThenJog{false};
+    std::function<void()> pressEstop, holdJog; // 连接前设置，之后只读
 };
 
 // 立即响应的假驱动，用来精确验证会话层的安全分支。
@@ -65,6 +69,9 @@ public:
         if (p_->failPoll) {
             return Result::Fail("bus");
         }
+        if (p_->finishMoves) {
+            moving_ = false;
+        }
         s            = {};
         s.online     = true;
         s.enabled    = enabled_;
@@ -77,13 +84,27 @@ public:
         x.actPos    = p_->loseFeedback ? kNaN : 0.0;
         x.followErr = p_->followErr;
         out.push_back(x);
+        // Poll 在本拍的往复/点动推进之前执行，在这里按急停即落在缺口内。
+        if (p_->estopBeforeNextLeg && !moving_) {
+            if (doneAt_ < 0.0) {
+                doneAt_ = x.t;
+            }
+            if (x.t - doneAt_ >= 0.30) { // 与会话的到位记录时长一致：本拍会下发下一程
+                p_->estopBeforeNextLeg = false;
+                p_->pressEstop();
+            }
+        }
+        if (p_->estopThenJog.exchange(false)) {
+            p_->pressEstop();
+            p_->holdJog(); // 操作者还按着点动键
+        }
         return Result::Ok();
     }
 
 private:
     std::shared_ptr<Probe> p_;
     bool                   enabled_ = false, moving_ = false, referenced_ = false;
-    double                 target_ = 0.0, t_ = 0.0;
+    double                 target_ = 0.0, t_ = 0.0, doneAt_ = -1.0;
 };
 
 const SafetyLimits kLimits{-10.0, 300.0, 300.0, 10000.0, 20.0, 300.0, 0.5};
@@ -125,7 +146,18 @@ protected:
     }
     std::shared_ptr<Probe> probe = std::make_shared<Probe>();
     std::vector<Event>     all;
-    AxisSession            session;
+    AxisSession            session{[this] {
+        if (probe->estopOnDequeue.exchange(false)) {
+            session.EmergencyStop();
+        }
+        if (probe->holdOnDequeue.exchange(false)) {
+            probe->held = true;
+            WaitFor([this] { return probe->release.load(); });
+        }
+    }};
+    bool Latched() {
+        return WaitFor([&] { return session.GetSnapshot().estopLatched; });
+    }
 };
 
 const MotionProfile kProfile{200.0, 3000.0, 3000.0, 0.0};
@@ -185,13 +217,62 @@ TEST_F(SessionTest, EStopLatchesAndDropsQueuedCommands) {
 
     // 排队中的命令在急停后不得执行。
     const int moves = probe->moves;
-    for (int i = 0; i < 50; ++i) {
-        session.SetLimits(kLimits);
-    }
-    session.MoveTo(5.0, kProfile, 0.01);
+    probe->holdOnDequeue = true;
+    session.SetLimits(kLimits);
+    ASSERT_TRUE(WaitFor([&] { return probe->held.load(); }));
+    session.MoveTo(5.0, kProfile, 0.01); // 工作线程被扣住，这条一定还在队列里
     session.EmergencyStop();
+    probe->release = true;
+    ASSERT_TRUE(Latched());
     Settle();
     EXPECT_EQ(probe->moves, moves);
+}
+
+// 以下四例：命令已取出（或本拍已在执行）时按急停，不得再向驱动下发使能/运动。
+TEST_F(SessionTest, EStopAfterDequeueBlocksEnable) {
+    ConnectFake();
+    probe->estopOnDequeue = true;
+    session.Enable();
+    ASSERT_TRUE(Latched());
+    EXPECT_EQ(probe->enables, 0);
+}
+
+TEST_F(SessionTest, EStopAfterDequeueBlocksMove) {
+    ConnectFake();
+    EnableAndZero();
+    probe->estopOnDequeue = true;
+    session.MoveTo(5.0, kProfile, 0.01);
+    ASSERT_TRUE(Latched());
+    EXPECT_EQ(probe->moves, 0);
+}
+
+TEST_F(SessionTest, EStopBlocksNextCycleLeg) {
+    probe->pressEstop = [this] { session.EmergencyStop(); };
+    ConnectFake();
+    EnableAndZero();
+    CycleSpec c;
+    c.a        = 0.0;
+    c.b        = 10.0;
+    c.dwellSec = 0.0;
+    c.count    = 2;
+    c.profile  = kProfile;
+    session.StartCycle(c, 0.01);
+    ASSERT_TRUE(WaitFor([&] { return probe->moves == 1; }));
+    probe->estopBeforeNextLeg = true;
+    probe->finishMoves        = true;
+    ASSERT_TRUE(Latched());
+    EXPECT_EQ(probe->moves, 1);
+}
+
+TEST_F(SessionTest, EStopBlocksJogStillHeld) {
+    probe->pressEstop = [this] { session.EmergencyStop(); };
+    probe->holdJog    = [this] { session.JogHold(10.0, kProfile); };
+    ConnectFake();
+    EnableAndZero();
+    probe->estopThenJog = true;
+    ASSERT_TRUE(Latched());
+    Settle();
+    EXPECT_EQ(probe->leases, 0);
 }
 
 TEST_F(SessionTest, TripsOnFollowErrorFaultFeedbackAndCommLoss) {

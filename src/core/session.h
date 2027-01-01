@@ -89,7 +89,8 @@ using Event =
 
 class AxisSession {
 public:
-    AxisSession();
+    // afterDequeue：仅供测试。工作线程取出命令后、执行前调用，用于确定性地复现时序问题。
+    explicit AxisSession(std::function<void()> afterDequeue = {});
     ~AxisSession(); // 受控停止并断使能后才返回
 
     AxisSession(const AxisSession&)            = delete;
@@ -166,6 +167,8 @@ private:
     void                 DoEmergencyStop(const std::string& reason);
     bool                 BeginMove(double target, const MotionProfile& profile, double band);
     [[nodiscard]] Result RequireIdle() const;
+    // 下发使能/运动前的最后一道检查：已锁定，或已请求但工作线程尚未处理。
+    [[nodiscard]] Result RequireNoEstop() const;
     void                 Publish();
 
     // 以下仅工作线程访问
@@ -187,6 +190,7 @@ private:
     Clock::time_point            jogRenewedAt_;
     std::uint64_t                captureSequence_ = 0;
     std::vector<Sample>          scratch_;
+    const std::function<void()>  afterDequeue_; // 构造后只读
 
     mutable std::mutex      mutex_; // 保护以下成员
     std::condition_variable wake_;

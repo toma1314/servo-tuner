@@ -18,7 +18,8 @@ constexpr std::size_t kMaxEvents       = 20000;
 
 } // namespace
 
-AxisSession::AxisSession() : worker_([this] { Run(); }) {
+AxisSession::AxisSession(std::function<void()> afterDequeue)
+    : afterDequeue_(std::move(afterDequeue)), worker_([this] { Run(); }) {
 }
 
 AxisSession::~AxisSession() {
@@ -106,14 +107,14 @@ void AxisSession::Enable() {
         if (r && !motionAllowed_) {
             r = Result::Fail("位置当量未核实");
         }
-        if (r && estopLatched_) {
-            r = Result::Fail("急停未复位");
-        }
         if (r && status_.estop) {
             r = Result::Fail("硬件急停有效");
         }
         if (r && status_.fault) {
             r = Result::Fail("驱动器处于报警状态");
+        }
+        if (r) {
+            r = RequireNoEstop();
         }
         if (r) {
             r = driver_->Enable();
@@ -411,6 +412,9 @@ void AxisSession::Tick() {
         }
     }
     if (command) {
+        if (afterDequeue_) {
+            afterDequeue_();
+        }
         command();
     }
     if (driver_) {
@@ -525,13 +529,20 @@ Result AxisSession::RequireIdle() const {
     return Result::Ok();
 }
 
+Result AxisSession::RequireNoEstop() const {
+    if (estopLatched_ || estopRequested_) {
+        return Result::Fail("急停未复位");
+    }
+    return Result::Ok();
+}
+
 bool AxisSession::BeginMove(double target, const MotionProfile& profile, double band) {
     Result r = ValidateMove(target, profile, limits_, status_);
-    if (r && estopLatched_) {
-        r = Result::Fail("急停未复位");
-    }
     if (r && !std::isfinite(latest_.actPos)) {
         r = Result::Fail("尚未收到位置反馈");
+    }
+    if (r) {
+        r = RequireNoEstop();
     }
     if (r) {
         r = driver_->MoveAbsolute(target, profile);
@@ -621,9 +632,6 @@ void AxisSession::AdvanceJog() {
         return;
     }
     Result r = jogging_ ? Result::Ok() : RequireIdle();
-    if (r && estopLatched_) {
-        r = Result::Fail("急停未复位");
-    }
     if (r) {
         r = ValidateJog(request->velocity, latest_.actPos, request->profile, limits_, status_);
     }
@@ -631,6 +639,9 @@ void AxisSession::AdvanceJog() {
     const auto now = Clock::now();
     if (r && jogging_ && request->velocity == jogVelocity_ && now - jogRenewedAt_ < kJogRenewEvery) {
         return;
+    }
+    if (r) {
+        r = RequireNoEstop();
     }
     if (r) {
         r = driver_->JogLease(request->velocity, kJogHorizonSec, request->profile);
