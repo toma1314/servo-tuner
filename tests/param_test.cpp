@@ -201,9 +201,12 @@ TEST(FileTest, WriteTextFileReplacesAtomically) {
     const auto path = dir / "a.json";
     ASSERT_TRUE(WriteTextFile(path, "one"));
     ASSERT_TRUE(WriteTextFile(path, "two"));
-    std::ifstream in(path);
-    std::string   text;
-    in >> text;
+    std::string text;
+    {
+        // Windows 下打开中的文件不可删除，读完即析构
+        std::ifstream in(path);
+        in >> text;
+    }
     EXPECT_EQ(text, "two");
     EXPECT_FALSE(std::filesystem::exists(dir / "a.json.tmp"));
     std::filesystem::remove_all(dir);
